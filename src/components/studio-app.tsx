@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ref, uploadBytes } from "firebase/storage";
 
-import { apiFetch } from "@/lib/auth/client-api";
+import { apiFetch, subscribeToApiRequestActivity } from "@/lib/auth/client-api";
 import { useClientAuth } from "@/lib/auth/client-auth";
 import { getClientStorage, hasFirebaseClientConfig } from "@/lib/firebase/client";
 import type {
@@ -19,6 +19,7 @@ import type {
 } from "@/lib/types";
 
 type ExploreTab = "tracks" | "artists" | "genres";
+type WorkspaceTab = "overview" | "explorer";
 
 interface ExplorePayload<T> {
   rows: T[];
@@ -56,6 +57,7 @@ interface TabbedDiscoverySectionProps {
   preferredOrder: string[];
   moduleDescriptions?: Record<string, string>;
   includeOtherModules?: boolean;
+  helperMessage?: string;
 }
 
 function TabbedDiscoverySection({
@@ -64,6 +66,7 @@ function TabbedDiscoverySection({
   preferredOrder,
   moduleDescriptions = {},
   includeOtherModules = true,
+  helperMessage,
 }: TabbedDiscoverySectionProps) {
   const grouped = useMemo(() => {
     const byModule = new Map<string, DiscoveryCard[]>();
@@ -117,6 +120,7 @@ function TabbedDiscoverySection({
   return (
     <section className="rounded-2xl border border-white/20 bg-black/30 p-4 backdrop-blur">
       <h2 className="mb-3 text-lg font-semibold text-white">{title}</h2>
+      {helperMessage ? <p className="mb-3 text-xs text-amber-200">{helperMessage}</p> : null}
       {modules.length === 0 ? <p className="text-sm text-slate-300">No cards yet. Import data to generate these.</p> : null}
 
       {modules.length > 0 ? (
@@ -211,11 +215,18 @@ function ArtistDiscoverySection(props: { cards: DiscoveryCard[] }) {
 }
 
 function GenreDiscoverySection(props: { cards: DiscoveryCard[] }) {
+  const hasUnknownGenre = props.cards.some((card) => card.kind === "genre" && card.title.trim().toLowerCase() === "unknown");
+
   return (
     <TabbedDiscoverySection
       title="Genre Discovery"
       cards={props.cards}
       preferredOrder={["Genre Time Capsule", "Genre Drift", "Genre Momentum", "Genre Staples"]}
+      helperMessage={
+        hasUnknownGenre
+          ? "Some artists are still mapped to Unknown. Enrichment runs during finalize, and coverage can improve on future rebuilds."
+          : "Genre enrichment is best-effort and may improve as the cache warms over time."
+      }
       moduleDescriptions={{
         "Genre Time Capsule":
           "Genres whose listening peak was in a prior year, highlighting older eras you spent meaningful time in.",
@@ -411,11 +422,14 @@ export function StudioApp() {
   const [artistDiscovery, setArtistDiscovery] = useState<DiscoveryResponse>({ generatedAt: "", cards: [] });
   const [genreDiscovery, setGenreDiscovery] = useState<DiscoveryResponse>({ generatedAt: "", cards: [] });
   const [erasSummary, setErasSummary] = useState<ErasResponse>({ generatedAt: "", eras: [] });
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("overview");
 
   const [tab, setTab] = useState<ExploreTab>("tracks");
   const [search, setSearch] = useState("");
   const [exploreRows, setExploreRows] = useState<Array<TracksExploreRow | ArtistsExploreRow | GenresExploreRow>>([]);
   const [exploreTotal, setExploreTotal] = useState(0);
+  const [isExploreLoading, setIsExploreLoading] = useState(false);
+  const [globalPendingApiCount, setGlobalPendingApiCount] = useState(0);
 
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [isBusy, setIsBusy] = useState(false);
@@ -455,7 +469,7 @@ export function StudioApp() {
 
   const loadDashboardData = useCallback(
     async (token: string) => {
-      const [dataset, tracks, artists, genres, eras] = await Promise.all([
+      const [datasetResult, tracksResult, artistsResult, genresResult, erasResult] = await Promise.allSettled([
         apiFetch<DatasetStateResponse>("/api/datasets/current", token, { method: "GET" }),
         apiFetch<DiscoveryResponse>("/api/discovery/tracks", token, { method: "GET" }),
         apiFetch<DiscoveryResponse>("/api/discovery/artists", token, { method: "GET" }),
@@ -463,11 +477,27 @@ export function StudioApp() {
         apiFetch<ErasResponse>("/api/eras", token, { method: "GET" }),
       ]);
 
-      setDatasetState(dataset);
-      setTrackDiscovery(tracks);
-      setArtistDiscovery(artists);
-      setGenreDiscovery(genres);
-      setErasSummary(eras);
+      if (datasetResult.status === "rejected") {
+        throw datasetResult.reason;
+      }
+
+      setDatasetState(datasetResult.value);
+
+      if (tracksResult.status === "fulfilled") {
+        setTrackDiscovery(tracksResult.value);
+      }
+
+      if (artistsResult.status === "fulfilled") {
+        setArtistDiscovery(artistsResult.value);
+      }
+
+      if (genresResult.status === "fulfilled") {
+        setGenreDiscovery(genresResult.value);
+      }
+
+      if (erasResult.status === "fulfilled") {
+        setErasSummary(erasResult.value);
+      }
     },
     [],
   );
@@ -476,19 +506,26 @@ export function StudioApp() {
     async (token: string, targetTab: ExploreTab, query: string) => {
       const requestKey = `${targetTab}::${query.trim().toLowerCase()}`;
       latestExploreRequestKey.current = requestKey;
+      setIsExploreLoading(true);
 
-      const payload = await apiFetch<ExplorePayload<TracksExploreRow | ArtistsExploreRow | GenresExploreRow>>(
-        `/api/explore/${targetTab}?q=${encodeURIComponent(query)}&offset=0&limit=50`,
-        token,
-        { method: "GET" },
-      );
+      try {
+        const payload = await apiFetch<ExplorePayload<TracksExploreRow | ArtistsExploreRow | GenresExploreRow>>(
+          `/api/explore/${targetTab}?q=${encodeURIComponent(query)}&offset=0&limit=50`,
+          token,
+          { method: "GET" },
+        );
 
-      if (latestExploreRequestKey.current !== requestKey) {
-        return;
+        if (latestExploreRequestKey.current !== requestKey) {
+          return;
+        }
+
+        setExploreRows(payload.rows);
+        setExploreTotal(payload.total);
+      } finally {
+        if (latestExploreRequestKey.current === requestKey) {
+          setIsExploreLoading(false);
+        }
       }
-
-      setExploreRows(payload.rows);
-      setExploreTotal(payload.total);
     },
     [],
   );
@@ -543,10 +580,12 @@ export function StudioApp() {
   }, [auth.idToken, loadDashboardData]);
 
   useEffect(() => {
-    if (!auth.idToken) {
+    if (!auth.idToken || workspaceTab !== "explorer") {
+      setIsExploreLoading(false);
       return;
     }
 
+    setIsExploreLoading(true);
     const timer = window.setTimeout(() => {
       loadExploreRows(auth.idToken as string, tab, search).catch((error) => {
         const message = error instanceof Error ? error.message : "Failed to load explorer rows.";
@@ -555,7 +594,7 @@ export function StudioApp() {
     }, 200);
 
     return () => window.clearTimeout(timer);
-  }, [auth.idToken, loadExploreRows, search, tab]);
+  }, [auth.idToken, loadExploreRows, search, tab, workspaceTab]);
 
   useEffect(() => {
     if (!auth.idToken) {
@@ -564,6 +603,14 @@ export function StudioApp() {
 
     resumeLatestFinalizeJobIfNeeded(auth.idToken).catch(() => undefined);
   }, [auth.idToken, resumeLatestFinalizeJobIfNeeded]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeToApiRequestActivity((pendingCount) => {
+      setGlobalPendingApiCount(pendingCount);
+    });
+
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     setExploreRows([]);
@@ -728,6 +775,14 @@ export function StudioApp() {
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-cyan-950 px-4 py-6 text-slate-100">
+      {globalPendingApiCount > 0 ? (
+        <div className="pointer-events-none fixed right-4 top-4 z-50 rounded-full border border-cyan-300/40 bg-slate-950/90 px-3 py-1 text-xs text-cyan-200 shadow-lg shadow-cyan-950/40 backdrop-blur">
+          <span className="inline-flex items-center gap-2">
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-cyan-300 border-t-transparent" />
+            API loading ({globalPendingApiCount})
+          </span>
+        </div>
+      ) : null}
       <div className="mx-auto max-w-6xl space-y-5">
         <header className="rounded-2xl border border-white/20 bg-black/25 p-4 backdrop-blur">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -794,50 +849,17 @@ export function StudioApp() {
           {statusMessage ? <p className="mt-2 text-sm text-cyan-200">{statusMessage}</p> : null}
         </section>
 
-        <ErasDraftSection eras={erasSummary.eras} />
-
-        <div className="grid gap-4 xl:grid-cols-3">
-          <div className="xl:col-span-2">
-            <TrackDiscoverySection cards={trackDiscovery.cards} />
-          </div>
-          <div className="space-y-4 xl:col-span-1">
-            <ArtistDiscoverySection cards={artistDiscovery.cards} />
-            <GenreDiscoverySection cards={genreDiscovery.cards} />
-          </div>
-        </div>
-
-        <section className="rounded-2xl border border-white/20 bg-black/30 p-4 backdrop-blur">
-          <h2 className="text-lg font-semibold text-white">Non-Track Content Views</h2>
-          <p className="mt-1 text-sm text-slate-300">
-            Episodes, audiobooks, and video listens stay separate from music rediscovery logic.
-          </p>
-          <div className="mt-3 grid gap-3 sm:grid-cols-3">
-            <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
-              <p className="text-xs uppercase tracking-wide text-cyan-300">Episodes</p>
-              <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.episodeRows ?? 0}</p>
-            </article>
-            <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
-              <p className="text-xs uppercase tracking-wide text-cyan-300">Audiobooks</p>
-              <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.audiobookRows ?? 0}</p>
-            </article>
-            <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
-              <p className="text-xs uppercase tracking-wide text-cyan-300">Video</p>
-              <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.videoRows ?? 0}</p>
-            </article>
-          </div>
-        </section>
-
         <section className="rounded-2xl border border-white/20 bg-black/30 p-4 backdrop-blur">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold text-white">Explorer</h2>
+            <h2 className="text-lg font-semibold text-white">Workspace</h2>
             <div className="flex items-center gap-2">
-              {(["tracks", "artists", "genres"] as ExploreTab[]).map((candidate) => (
+              {(["overview", "explorer"] as WorkspaceTab[]).map((candidate) => (
                 <button
                   key={candidate}
                   type="button"
-                  onClick={() => setTab(candidate)}
-                  className={`rounded-md px-3 py-1 text-sm transition ${
-                    candidate === tab
+                  onClick={() => setWorkspaceTab(candidate)}
+                  className={`rounded-md px-3 py-1 text-sm capitalize transition ${
+                    candidate === workspaceTab
                       ? "bg-cyan-500 text-slate-900"
                       : "border border-white/20 text-slate-200 hover:bg-white/10"
                   }`}
@@ -847,22 +869,83 @@ export function StudioApp() {
               ))}
             </div>
           </div>
-
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <input
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={`Search ${tab}`}
-              className="w-full max-w-sm rounded-md border border-white/20 bg-black/20 px-3 py-2 text-sm"
-            />
-            <p className="text-xs text-slate-300">{exploreTotal} matching rows</p>
-          </div>
-
-          <div className="mt-3">
-            <ExploreTable tab={tab} data={exploreRows} />
-          </div>
+          <p className="mt-2 text-xs text-slate-300">
+            {workspaceTab === "overview"
+              ? "Overview focuses on rediscovery modules and era snapshots."
+              : "Explorer is a dedicated deep-dive view for searching tracks, artists, and genres."}
+          </p>
         </section>
+
+        {workspaceTab === "overview" ? (
+          <>
+            <ErasDraftSection eras={erasSummary.eras} />
+
+            <div className="space-y-4">
+              <TrackDiscoverySection cards={trackDiscovery.cards} />
+              <ArtistDiscoverySection cards={artistDiscovery.cards} />
+              <GenreDiscoverySection cards={genreDiscovery.cards} />
+            </div>
+
+            <section className="rounded-2xl border border-white/20 bg-black/30 p-4 backdrop-blur">
+              <h2 className="text-lg font-semibold text-white">Non-Track Content Views</h2>
+              <p className="mt-1 text-sm text-slate-300">
+                Episodes, audiobooks, and video listens stay separate from music rediscovery logic.
+              </p>
+              <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
+                  <p className="text-xs uppercase tracking-wide text-cyan-300">Episodes</p>
+                  <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.episodeRows ?? 0}</p>
+                </article>
+                <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
+                  <p className="text-xs uppercase tracking-wide text-cyan-300">Audiobooks</p>
+                  <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.audiobookRows ?? 0}</p>
+                </article>
+                <article className="rounded-xl border border-white/10 bg-slate-900/70 p-3">
+                  <p className="text-xs uppercase tracking-wide text-cyan-300">Video</p>
+                  <p className="mt-1 text-2xl font-semibold text-white">{datasetState?.summary?.videoRows ?? 0}</p>
+                </article>
+              </div>
+            </section>
+          </>
+        ) : (
+          <section className="rounded-2xl border border-white/20 bg-black/30 p-4 backdrop-blur">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-semibold text-white">Explorer</h2>
+              <div className="flex items-center gap-2">
+                {(["tracks", "artists", "genres"] as ExploreTab[]).map((candidate) => (
+                  <button
+                    key={candidate}
+                    type="button"
+                    onClick={() => setTab(candidate)}
+                    className={`rounded-md px-3 py-1 text-sm transition ${
+                      candidate === tab
+                        ? "bg-cyan-500 text-slate-900"
+                        : "border border-white/20 text-slate-200 hover:bg-white/10"
+                    }`}
+                  >
+                    {candidate}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <input
+                type="search"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder={`Search ${tab}`}
+                className="w-full max-w-sm rounded-md border border-white/20 bg-black/20 px-3 py-2 text-sm"
+              />
+              <p className="text-xs text-slate-300">{isExploreLoading ? `Loading ${tab}...` : `${exploreTotal} matching rows`}</p>
+            </div>
+
+            <div className="mt-3">
+              {isExploreLoading ? <p className="mb-2 text-xs text-cyan-200">Fetching latest {tab} explorer rows...</p> : null}
+              <ExploreTable tab={tab} data={exploreRows} />
+            </div>
+          </section>
+        )}
       </div>
     </main>
   );

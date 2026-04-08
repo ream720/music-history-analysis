@@ -1,36 +1,88 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Spotify Farewell Studio
 
-## Getting Started
+Private Next.js app for rediscovering your Spotify history while migrating to Tidal.
 
-First, run the development server:
+## What This Builds
+
+- Firebase Auth-gated app (`Google + Email`)
+- Firebase Storage raw + derived artifact paths
+- Ingest pipeline: Spotify JSON -> normalized SQLite + summary/discovery JSON artifacts
+- Co-equal discovery surfaces for tracks, artists, and genres
+- Genre enrichment via open metadata providers (MusicBrainz -> Wikidata -> iTunes fallback) with cache
+
+## Data Contracts
+
+### Raw Uploads
+
+- `users/{uid}/raw/{importId}/{fileName}.json`
+
+### Derived Artifacts
+
+- `users/{uid}/derived/{datasetId}/spotify.db`
+- `users/{uid}/derived/{datasetId}/summary/dataset-summary.json`
+- `users/{uid}/derived/{datasetId}/summary/explore-{tracks|artists|genres}.json`
+- `users/{uid}/derived/{datasetId}/summary/eras.json`
+- `users/{uid}/derived/{datasetId}/discovery/{tracks|artists|genres}.json`
+- `users/{uid}/derived/active-dataset.json`
+- `users/{uid}/derived/genre-enrichment-cache.json`
+
+## API Endpoints
+
+- `POST /api/imports/create`
+- `POST /api/imports/finalize` (queues async build job)
+- `GET /api/imports/jobs/{jobId}`
+- `GET /api/imports/jobs/latest`
+- `GET /api/datasets/current`
+- `GET /api/discovery/tracks`
+- `GET /api/discovery/artists`
+- `GET /api/discovery/genres`
+- `GET /api/eras`
+- `GET /api/explore/[tracks|artists|genres]?q=&offset=&limit=`
+
+## Setup
+
+1. Install dependencies:
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+pnpm install
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+2. Copy env template and fill values:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+cp .env.example .env.local
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+3. In Firebase Console:
+- Enable Auth providers: Google + Email/Password
+- Configure Storage bucket
+- Apply `storage.rules` (or run `npx -y firebase-tools@latest deploy --only storage`)
 
-## Learn More
+4. Run locally:
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+pnpm dev
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Notes
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- `MEANINGFUL_PLAY_MS` defaults to `30000`.
+- Genre enrichment is best-effort; missing lookups become `Unknown`.
+- No Spotify API usage in v1.
+- Playlist import adapter scaffold lives at `src/lib/server/playlist-adapters.ts` for future file support.
 
-## Deploy on Vercel
+## Testing
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```bash
+pnpm test
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Deploy
+
+- Recommended: Vercel for app hosting + Firebase Auth/Storage backend.
+
+## Engineering Docs
+
+- See [`docs/engineering-overview.md`](docs/engineering-overview.md) for architecture, API contracts, enrichment providers, async finalize flow, and operations details.
+- See [`docs/performance-options.md`](docs/performance-options.md) for runtime optimization options, zip-upload tradeoffs, and prioritized performance roadmap.
+- See [`docs/eras-draft.md`](docs/eras-draft.md) for the first-pass timeline/eras design and implementation notes.

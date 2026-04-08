@@ -12,6 +12,7 @@
 
 # testing
 /coverage
+/.local-firebase-storage
 
 # next.js
 /.next/
